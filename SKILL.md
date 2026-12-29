@@ -13,7 +13,7 @@ NFA matcher (not Blood's regex package).
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-globset@v0.1.0 --name globset
+blood pkg add github:Zul-Qarnain/blood-globset@v0.1.1 --name globset
 blood pkg lock
 ```
 
@@ -38,7 +38,9 @@ set.matches("src/bar/foo.rs")   // [0, 1] indices, in order
 set.is_match("src/lib.rs")      // any glob
 set.matches_all("src/lib.rs")   // every glob; empty set is true
 
-globset.escape("a*b")           // "a[*]b" literal glob
+globset.escape("a*b")           // "a[*]b" literal glob (\ not bracketed, as in Rust)
+let into = Vec.new<u64>()
+set.matches_into("src/lib.rs", mut into)  // clear + refill, Rust matches_into
 globset.Candidate.new("src/lib.rs").basename()    // "lib.rs"
 globset.Candidate.new("src/lib.rs").extension()   // ".rs"
 ```

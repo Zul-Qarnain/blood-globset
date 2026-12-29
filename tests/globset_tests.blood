@@ -518,3 +518,80 @@ test "builder options combine" {
     assert globset.Glob.with_options("*.TXT", opts)?.is_match("notes.txt")
     assert !globset.Glob.with_options("*.TXT", opts)?.is_match("a/notes.txt")
 }
+
+test "case insensitive class ranges spanning case boundary" {
+    // Regression: folding only the endpoints of [Z-a] gives the
+    // empty range [z-a], so `z` used to miss even though `Z`
+    // is in the class. Rust (?i)[Z-a] matches both cases.
+    assert matches_casei("[Z-a]", "Z")?
+    assert matches_casei("[Z-a]", "z")?
+    assert matches_casei("[Z-a]", "a")?
+    assert matches_casei("[Z-a]", "A")?
+    assert matches_casei("[Z-a]", "[")?
+    assert !matches_casei("[Z-a]", "b")?
+    assert !matches_casei("[!Z-a]", "z")?
+    assert !matches_casei("[!Z-a]", "Z")?
+    assert matches_casei("[!Z-a]", "b")?
+    // Alternating upper/lower blocks (Latin Extended).
+    assert matches_casei("[Ā-Ē]", "ā")?
+    assert matches_casei("[Ā-Ē]", "ē")?
+    assert matches_casei("[Ā-Ē]", "Ē")?
+    assert !matches_casei("[Ā-Ē]", "ĕ")?
+    assert matches_casei("[ā-ă]", "Ā")?
+    assert matches_casei("[ā-ă]", "Ă")?
+    // Greek and Cyrillic spans.
+    assert matches_casei("[Α-Ω]", "ω")?
+    assert matches_casei("[А-Я]", "я")?
+    assert !matches_casei("[А-Я]", "ё")?
+    // One-off folds inside a range: Kelvin sign, long s.
+    assert matches_casei("[K]", "k")?
+    assert matches_casei("[ſ]", "s")?
+    assert matches_casei("[K]", "K")?
+}
+
+test "glob set matches into reuses vector" {
+    let set = globset.GlobSetBuilder.new()
+        .add(globset.Glob.new("*.rs")?)
+        .add(globset.Glob.new("src/lib.rs")?)
+        .add(globset.Glob.new("src/**/foo.rs")?)
+        .build()
+    let into: Vec<u64> = [99, 100]
+    set.matches_into("src/bar/baz/foo.rs", mut into)
+    assert into.len() == 2
+    assert into[0] == 0
+    assert into[1] == 2
+    // Cleared on every call, including a no-match path.
+    set.matches_into("notes.txt", mut into)
+    assert into.len() == 0
+    set.matches_candidate_into(globset.Candidate.new("src/lib.rs"), mut into)
+    assert into.len() == 2
+    assert into[0] == 0
+    assert into[1] == 1
+    let empty = globset.GlobSet.empty()
+    empty.matches_into("src/lib.rs", mut into)
+    assert into.len() == 0
+}
+
+test "error accessors mirror rust" {
+    let result = try globset.Glob.new("[z-a]")
+    match result {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.glob() == "[z-a]"
+            assert err.kind() == globset.ErrorKind.InvalidRange { start: 122, end: 97 }
+            assert err.glob == "[z-a]"
+        }
+    }
+}
+
+test "escape backslash caveat matches rust" {
+    // Upstream parity, documented in README: escape does not
+    // bracket a backslash, so the escaped form of a literal
+    // backslash string does not round-trip under the default
+    // backslash_escape option. With the option off it does.
+    assert globset.escape("a\\b") == "a\\b"
+    assert matches(globset.escape("a\\b"), "ab")?
+    assert !matches(globset.escape("a\\b"), "a\\b")?
+    assert matches_nobslash(globset.escape("a\\b"), "a\\b")?
+    assert matches("[\\\\]", "\\")?
+}

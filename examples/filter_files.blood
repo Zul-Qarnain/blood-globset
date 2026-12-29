@@ -68,4 +68,18 @@ pub fn main() fails { globset.Error } {
         .build()?
     let _ = dbg("unclosed class is literal: ${unclosed.is_match("[abc")}")
     let _ = dbg("matches_all candidate: ${direct.matches_all_candidate(globset.Candidate.new("README.md"))}")
+    // Reuse one vector across paths with matches_into.
+    let into = Vec.new<u64>()
+    for i in 0..files.len() {
+        set.matches_into(files[i], mut into)
+        let _ = dbg("into ${files[i]} -> ${into}")
+    }
+    set.matches_candidate_into(candidate, mut into)
+    let _ = dbg("into candidate -> ${into}")
+    // Parse errors carry the pattern and kind, like Rust.
+    let bad = try globset.Glob.new("[z-a]")
+    match bad {
+        .Ok(_) => { let _ = dbg("unexpected: [z-a] parsed") }
+        .Err(err) => { let _ = dbg("bad glob ${err.glob()} kind ${err.kind()}") }
+    }
 }

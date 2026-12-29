@@ -1,7 +1,7 @@
 /// Cross-platform single glob and glob set matching for Blood, ported from the Rust globset crate 0.4.22: `*`, `?`, recursive `**`, character and POSIX classes, nested alternates, builder options and candidate paths. Pure Blood, no capabilities.
 Package {
     name: "globset"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     toolchain: "0.0.26"
 }

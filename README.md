@@ -3,7 +3,7 @@
 [![CI](https://github.com/Zul-Qarnain/blood-globset/actions/workflows/ci.yml/badge.svg)](https://github.com/Zul-Qarnain/blood-globset/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-red.svg)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-27%20offline-brightgreen.svg)](#develop)
+[![Tests](https://img.shields.io/badge/tests-31%20offline-brightgreen.svg)](#develop)
 
 **Glob matching for [Blood](https://github.com/anomalyco/blood)** —
 single globs and glob sets, ported from the Rust
@@ -24,7 +24,7 @@ as expected) instead of one byte.
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-globset@v0.1.0 --name globset
+blood pkg add github:Zul-Qarnain/blood-globset@v0.1.1 --name globset
 blood pkg lock
 ```
 
@@ -107,7 +107,12 @@ Standard Unix-style glob syntax, exactly as in Rust globset:
   `upper`, `xdigit`), combinable with ranges: `[[:digit:]a-f]`.
 - Metacharacters can be escaped with class notation: `[*]`
   matches `*`. `globset.escape(s)` brackets every metacharacter
-  in a literal string for you.
+  in a literal string for you. Upstream caveat, kept for
+  parity: `escape` does not bracket `\`, so under the default
+  `backslash_escape` the escaped form of a string containing a
+  literal backslash does not round-trip (`escape("a\\b")`
+  matches `ab`, not `a\b`); use `backslash_escape(false)` or
+  write `[\\]` yourself.
 - With `backslash_escape` on (the default), `\` escapes the next
   character: `\*` matches `*`, `\\` matches `\`, and `\a` matches
   `a`. With it off, `\` is an ordinary literal character.
@@ -132,6 +137,8 @@ normalised.
 | `globset.GlobSet.new([glob, ...])` / `globset.GlobSet.empty()` | Build directly |
 | `set.is_match(path)` / `set.matches_all(path)` | Any / every glob matches; empty set matches all |
 | `set.matches(path)` | `Vec<u64>` of matching indices, in order |
+| `set.matches_into(path, mut into)` / `set.matches_candidate_into(c, mut into)` | Rust `matches_into`: clear and refill a caller-owned `Vec<u64>` |
+| `err.glob()` / `err.kind()` | Rust `Error::glob` / `Error::kind` accessors (fields also public) |
 | `set.len()` / `set.is_empty()` | Size of the set |
 | `globset.escape(s)` | Bracket-escape metacharacters in a literal |
 
@@ -198,15 +205,15 @@ blood test
 blood run globset.examples.filter_files.main
 ```
 
-27 offline tests: the Rust crate's own vectors plus Bangla,
+31 offline tests: the Rust crate's own vectors plus Bangla,
 emoji, newline and edge cases.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please **star the
-repository first** — starring is how this small project gets
-discovered, and a star-gate check blocks merging until you have.
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and pull requests are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md). Starring the repository is
+appreciated and helps discovery, but nothing blocks merging
+on it.
 
 ## License
 

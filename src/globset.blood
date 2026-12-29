@@ -191,7 +191,12 @@ priv fn substr(s: str, start: u64, end: u64) -> str {
 
 /// Escape glob metacharacters in `s` by bracketing them, exactly
 /// like Rust's `globset::escape`: `escape("foo*bar")` is
-/// `"foo[*]bar"`, and the result as a glob matches `s` literally.
+/// `"foo[*]bar"`. Note the upstream caveat, kept for parity:
+/// `\\` is not bracketed, so with backslash_escape on (the
+/// default) the result does not match a literal backslash in
+/// `s` — `escape("a\\b")` is `"a\\b"`, which matches `"ab"`.
+/// Build such patterns with backslash_escape off, or bracket
+/// the backslash yourself as `[\\]`.
 pub fn escape(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for c in s.chars() {
@@ -262,6 +267,78 @@ priv fn fold_eq(a: u64, b: u64, case_insensitive: bool) -> bool {
     if a == b { return true }
     if !case_insensitive { return false }
     fold(a) == fold(b)
+}
+
+// Folded image of a character-class range, for case_insensitive
+// classes. Folding only the two endpoints is wrong when a range
+// spans a case boundary: `[Z-a]` folds to `[z-a]` (empty), yet
+// `z` must match because `Z` is in the class. Instead intersect
+// the range with every interval on which `fold` is a constant
+// shift (the intervals in `fold` above) and shift the overlap.
+// The reverse direction (class holds the lowercase form, path
+// has the uppercase) is covered by folding the path character
+// in `class_matches`.
+priv fn fold_range_image(lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    // (first, last, shift, step): step 2 for the alternating
+    // upper/lower blocks, where only every other codepoint folds.
+    let intervals: Vec<(u64, u64, u64, u64)> = [
+        (65, 90, 32, 1),
+        (192, 214, 32, 1),
+        (216, 222, 32, 1),
+        (256, 310, 1, 2),
+        (313, 327, 1, 2),
+        (330, 374, 1, 2),
+        (377, 381, 1, 2),
+        (913, 929, 32, 1),
+        (931, 937, 32, 1),
+        (1024, 1039, 80, 1),
+        (1040, 1071, 32, 1),
+        (1120, 1152, 1, 2),
+        (1162, 1214, 1, 2),
+        (1329, 1366, 48, 1),
+        (4256, 4293, 7264, 1),
+        (65313, 65338, 32, 1),
+    ]
+    for i in 0..intervals.len() {
+        let first = intervals[i].0
+        let last = intervals[i].1
+        let shift = intervals[i].2
+        let step = intervals[i].3
+        let start = if lo > first { lo } else { first }
+        let end = if hi < last { hi } else { last }
+        if start > end {
+            continue
+        }
+        if step == 2 {
+            // Only codepoints with the same parity as `first`
+            // fold; widening to the whole shifted span is safe
+            // because the in-between codepoints are already in
+            // the original range (see tests for `[Z-a]`-style
+            // spans in alternating blocks).
+            let s = if start % 2 == first % 2 { start } else { start + 1 }
+            let e = if end % 2 == first % 2 { end } else { end - 1 }
+            if s > e {
+                continue
+            }
+            out.push((s + shift, e + shift))
+        } else {
+            out.push((start + shift, end + shift))
+        }
+    }
+    // One-off folds from `fold` above.
+    let specials: Vec<(u64, u64)> = [
+        (181, 956),
+        (376, 255),
+        (383, 115),
+        (962, 963),
+        (8490, 107),
+        (8491, 229),
+    ]
+    for i in 0..specials.len() {
+        if specials[i].0 >= lo && specials[i].0 <= hi {
+            out.push((specials[i].1, specials[i].1))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -679,11 +756,7 @@ priv fn Compiler.compile_token(mut c: Compiler, tok: Token, next: u64) -> u64 {
             let expanded = ranges.clone()
             if c.options.case_insensitive {
                 for i in 0..ranges.len() {
-                    let lo = fold(ranges[i].0)
-                    let hi = fold(ranges[i].1)
-                    if lo <= hi && (lo != ranges[i].0 || hi != ranges[i].1) {
-                        expanded.push((lo, hi))
-                    }
+                    fold_range_image(ranges[i].0, ranges[i].1, mut expanded)
                 }
             }
             c.add(State.Class {
@@ -976,6 +1049,18 @@ priv fn tokens_to_regex(mut out: std.bytes.Bytes, tokens: Vec<Token>, options: O
 // Public API.
 // ---------------------------------------------------------------------
 
+/// The pattern that failed to parse, mirroring Rust's
+/// `Error::glob` (here always present; Rust's is an Option
+/// because its regex-compilation error has no glob).
+pub fn Error.glob(e: Error) -> str {
+    e.glob.clone()
+}
+
+/// Why parsing failed, mirroring Rust's `Error::kind`.
+pub fn Error.kind(e: Error) -> ErrorKind {
+    e.kind
+}
+
 /// Parse `pattern` with default options (Rust on Unix).
 pub fn Glob.new(pattern: str) -> Glob fails { Error } {
     Glob.with_options(pattern, Options {
@@ -1267,4 +1352,35 @@ pub fn GlobSet.matches(s: GlobSet, path: str) -> Vec<u64> {
 /// Indices of every glob that matches this candidate, in order.
 pub fn GlobSet.matches_candidate(s: GlobSet, candidate: Candidate) -> Vec<u64> {
     s.matches(candidate.path)
+}
+
+/// Like `matches`, but writes into a caller-owned vector,
+/// mirroring Rust's `GlobSet::matches_into`: `into` is cleared
+/// first, then filled with the matching indices in order.
+/// Reuse one vector across many paths to avoid reallocating.
+///
+/// ```blood
+/// let into = Vec.new<u64>()
+/// set.matches_into("src/lib.rs", mut into)
+/// ```
+pub fn GlobSet.matches_into(s: GlobSet, path: str, mut into: Vec<u64>) {
+    while into.len() > 0 {
+        let _ = into.pop() ?? 0
+    }
+    for i in 0..s.matchers.len() {
+        if s.matchers[i].clone().is_match(path) {
+            into.push(i)
+        }
+    }
+}
+
+/// Like `matches_candidate`, but writes into a caller-owned
+/// vector, mirroring Rust's `GlobSet::matches_candidate_into`:
+/// `into` is cleared first, then filled in order.
+pub fn GlobSet.matches_candidate_into(
+    s: GlobSet,
+    candidate: Candidate,
+    mut into: Vec<u64>,
+) {
+    s.matches_into(candidate.path, mut into)
 }
