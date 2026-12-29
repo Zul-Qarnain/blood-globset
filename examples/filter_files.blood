@@ -1,0 +1,71 @@
+namespace globset.examples.filter_files
+
+/// Filter a file list with a GlobSet, then a did-you-mean style
+/// suggestion: which pattern almost matched a missed file?
+/// All data is fake. This package declares `caps: []`, so the
+/// example prints with `dbg` instead of stdio.
+/// Run: blood run globset.examples.filter_files.main
+pub fn main() fails { globset.Error } {
+    let set = globset.GlobSetBuilder.new()
+        .add(globset.Glob.new("src/**/*.blood")?)
+        .add(globset.Glob.new("*.md")?)
+        .add(globset.Glob.new("**/test_*.blood")?)
+        .build()
+    let files = [
+        "src/main.blood",
+        "src/net/http.blood",
+        "README.md",
+        "docs/guide.md",
+        "tests/test_glob.blood",
+        "src/main.rs",
+        "ঢাকা/নোট.md",
+    ]
+    for i in 0..files.len() {
+        let found = set.matches(files[i])
+        let _ = dbg("${files[i]} -> patterns ${found}")
+    }
+    // One glob, configured: `*` must not cross a separator.
+    let flat = globset.GlobBuilder.new("*.blood")
+        .literal_separator(true)
+        .build()?
+        .compile_matcher()
+    let _ = dbg("flat *.blood matches main.blood: ${flat.is_match("main.blood")}")
+    let _ = dbg("flat *.blood matches src/main.blood: ${flat.is_match("src/main.blood")}")
+    // Did you mean: a missed file that only differs by case.
+    let wanted = globset.GlobBuilder.new("readme.md")
+        .case_insensitive(true)
+        .build()?
+        .compile_matcher()
+    let _ = dbg("did you mean README.md: ${wanted.is_match("README.md")}")
+    // Escaping a literal filename into a glob.
+    let literal = globset.escape("notes [draft].md")
+    let _ = dbg("escaped: $literal matches: ${globset.Glob.new(literal)?.is_match("notes [draft].md")}")
+    // A short tour of the rest of the API.
+    let one = globset.Glob.new("src/**/*.blood")?
+    let _ = dbg("pattern: ${one.glob()} regex: ${one.regex()}")
+    let _ = dbg("case_insensitive default: ${one.options().case_insensitive}")
+    let candidate = globset.Candidate.new("src/net/http.blood")
+    let _ = dbg("candidate ${candidate.path()} basename ${candidate.basename()} ext ${candidate.extension()}")
+    let _ = dbg("matcher vs candidate: ${one.compile_matcher().is_match_candidate(candidate)}")
+    let _ = dbg("set vs candidate: ${set.is_match_candidate(candidate)} ${set.matches_candidate(candidate)}")
+    let _ = dbg("set len ${set.len()} empty ${set.is_empty()} all ${set.matches_all("src/main.blood")}")
+    let _ = dbg("empty set: ${globset.GlobSet.empty().is_empty()}")
+    let direct = globset.GlobSet.new([globset.Glob.new("*.md")?])
+    let _ = dbg("direct set matches README.md: ${direct.is_match("README.md")}")
+    let opts = globset.Options {
+        case_insensitive: false,
+        literal_separator: false,
+        backslash_escape: false,
+        empty_alternates: true,
+        allow_unclosed_class: true,
+    }
+    let permissive = globset.Glob.with_options("foo{,.txt}", opts)?
+    let _ = dbg("empty alternate matches foo: ${permissive.is_match("foo")}")
+    let unclosed = globset.GlobBuilder.new("[abc")
+        .allow_unclosed_class(true)
+        .backslash_escape(false)
+        .empty_alternates(true)
+        .build()?
+    let _ = dbg("unclosed class is literal: ${unclosed.is_match("[abc")}")
+    let _ = dbg("matches_all candidate: ${direct.matches_all_candidate(globset.Candidate.new("README.md"))}")
+}

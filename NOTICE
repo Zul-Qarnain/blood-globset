@@ -1,0 +1,18 @@
+blood-globset
+Copyright (c) 2026 Mohammad Shihab Hossain
+Licensed under the MIT License; see LICENSE.
+
+This package is an independent Blood implementation of the
+behaviour of the Rust `globset` crate, version 0.4.22:
+
+    globset — cross platform single glob and glob set matching
+    Copyright (c) Andrew Gallant (BurntSushi)
+    https://github.com/BurntSushi/ripgrep/tree/master/crates/globset
+    Licensed under MIT OR Unlicense
+
+Syntax, builder options, error kinds and test vectors were
+ported from that crate's documentation and test suite. No Rust
+source code was copied; the parser and matcher were written
+fresh for Blood. Known deliberate divergences (codepoint
+matching, no Windows path normalisation, case-folding coverage)
+are documented in README.md.

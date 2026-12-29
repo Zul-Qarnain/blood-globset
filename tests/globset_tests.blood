@@ -1,0 +1,520 @@
+namespace globset.tests
+
+// Test vectors ported from the Rust globset 0.4.22 test suite
+// (MIT OR Unlicense, see README attribution), plus Bangla, emoji,
+// newline and edge cases of our own. Where Blood deliberately
+// diverges (codepoint `?`/classes instead of Rust's byte regex),
+// the test says so.
+
+fn matches(pattern: str, path: str) -> bool fails { globset.Error } {
+    globset.Glob.new(pattern)?.compile_matcher().is_match(path)
+}
+
+fn matches_casei(pattern: str, path: str) -> bool fails { globset.Error } {
+    globset.GlobBuilder.new(pattern).case_insensitive(true).build()?.compile_matcher().is_match(path)
+}
+
+fn matches_litsep(pattern: str, path: str) -> bool fails { globset.Error } {
+    globset.GlobBuilder.new(pattern).literal_separator(true).build()?.compile_matcher().is_match(path)
+}
+
+fn matches_nobslash(pattern: str, path: str) -> bool fails { globset.Error } {
+    globset.GlobBuilder.new(pattern).backslash_escape(false).build()?.compile_matcher().is_match(path)
+}
+
+fn matches_ealt(pattern: str, path: str) -> bool fails { globset.Error } {
+    globset.GlobBuilder.new(pattern).empty_alternates(true).build()?.compile_matcher().is_match(path)
+}
+
+fn matches_unclosed(pattern: str, path: str) -> bool fails { globset.Error } {
+    globset.GlobBuilder.new(pattern).allow_unclosed_class(true).build()?.compile_matcher().is_match(path)
+}
+
+fn error_kind(pattern: str) -> globset.ErrorKind {
+    let result = try globset.Glob.new(pattern)
+    match result {
+        .Ok(_) => globset.ErrorKind.DanglingEscape,
+        .Err(err) => err.kind,
+    }
+}
+
+test "literal and star basics" {
+    assert matches("a", "a")?
+    assert !matches("a", "b")?
+    assert !matches("a", "foo/a")?
+    assert matches("a*b", "a_b")?
+    assert matches("a*b*c", "abc")?
+    assert matches("a*b*c", "a_b_c")?
+    assert matches("a*b*c", "a___b___c")?
+    assert matches("abc*abc*abc", "abcabcabcabcabcabcabc")?
+    assert matches("a*a*a*a*a*a*a*a*a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    assert matches("a*b[xyz]c*d", "abxcdbxcddd")?
+    assert matches("*.rs", ".rs")?
+    assert matches("*.rs", "foo.rs")?
+    assert matches("*.rs", "foo/bar.rs")?
+    assert !matches("*.rs", "Cargo.toml")?
+    assert !matches("a*b*c", "abcd")?
+    assert matches("*hello.txt", "hello.txt")?
+    assert matches("*hello.txt", "gareth_says_hello.txt")?
+    assert matches("*hello.txt", "some/path/to/hello.txt")?
+    assert matches("*hello.txt", "/an/absolute/path/to/hello.txt")?
+    assert !matches("*hello.txt", "hello.txt-and-then-some")?
+    assert !matches("*hello.txt", "goodbye.txt")?
+}
+
+test "empty pattern and empty path" {
+    assert matches("", "")?
+    assert !matches("", "a")?
+    assert !matches("a", "")?
+    assert matches("*", "")?
+    assert matches("**", "")?
+    assert matches("**", "abcde")?
+    assert matches("**", ".asdf")?
+    assert matches("**", "/x/.asdf")?
+    assert matches("**/*", "")?
+    assert matches("{}", "")?
+    assert matches("{,}", "")?
+    assert !matches("?", "")?
+}
+
+test "question mark" {
+    assert matches("?", "a")?
+    assert matches("a?b", "acb")?
+    assert !matches("a?b", "ab")?
+    assert !matches("a?b", "accb")?
+    assert matches("abc?def", "abc/def")?
+    assert !matches_litsep("abc?def", "abc/def")?
+}
+
+test "recursive prefix" {
+    assert matches("**/test", "one/two/test")?
+    assert matches("**/test", "one/test")?
+    assert matches("**/test", "test")?
+    assert !matches("**/foo", "foofoo")?
+    assert matches("**/foo/bar", "foo/bar")?
+    assert !matches("**/foo/bar", "foofoo/bar")?
+    assert matches("**/.*", ".abc")?
+    assert matches("**/.*", "abc/.abc")?
+    assert !matches("**/.*", "ab.c")?
+    assert !matches("**/.*", "abc/ab.c")?
+    assert matches("/**/test", "/one/two/test")?
+    assert matches("/**/test", "/one/test")?
+    assert matches("/**/test", "/test")?
+    assert !matches("/**/test", "test")?
+    assert !matches("/**/test", "/one/notthis")?
+}
+
+test "recursive suffix" {
+    assert matches("test/**", "test/")?
+    assert matches("test/**", "test/one")?
+    assert matches("test/**", "test/one/two")?
+    assert !matches("test/**", "test")?
+    assert !matches("foo/**", "foo")?
+    assert matches(".*/**", ".abc/abc")?
+    assert !matches(".*/**", "a.bc")?
+    assert !matches(".*/**", ".abc")?
+    assert matches("a/**", "a/")?
+    assert matches("a/**/**", "a/b")?
+    assert !matches("a/**", "a")?
+}
+
+test "recursive zero or more directories" {
+    assert matches("some/**/needle.txt", "some/needle.txt")?
+    assert matches("some/**/needle.txt", "some/one/needle.txt")?
+    assert matches("some/**/needle.txt", "some/one/two/needle.txt")?
+    assert matches("some/**/needle.txt", "some/other/needle.txt")?
+    assert !matches("some/**/needle.txt", "some/other/notthis.txt")?
+    assert matches("some/**/**/needle.txt", "some/needle.txt")?
+    assert matches("some/**/**/needle.txt", "some/one/two/needle.txt")?
+    assert matches("a/**/b", "a/b")?
+    assert matches("a/**/b", "a/x/y/b")?
+    assert !matches("a/**/b", "a/x/y/c")?
+    assert matches("some/*/needle.txt", "some/one/needle.txt")?
+    assert !matches("some/*/needle.txt", "some/needle.txt")?
+    assert !matches_litsep("some/*/needle.txt", "some/one/two/needle.txt")?
+}
+
+test "double star elsewhere is two stars" {
+    // Rust 0.4.22: `**` not next to a separator is just `*` twice.
+    assert matches("a**", "abc")?
+    assert matches("**a", "bca")?
+    assert matches("a**b", "axxb")?
+    assert matches("***", "anything")?
+    assert matches("***", "")?
+    assert matches("/a**b", "/axxb")?
+    assert matches("**/", "a/b")?
+    assert matches("**/**", "a/b")?
+    assert matches("**/*", "foo/")?
+    assert matches_litsep("**/*", "")?
+    assert matches_litsep("**/*", "foo/")?
+    assert matches_litsep("**/.*", "foo/..")?
+}
+
+test "character classes" {
+    assert matches("[a]", "a")?
+    assert !matches("[a]", "b")?
+    assert matches("[!a]", "b")?
+    assert !matches("[!a]", "a")?
+    assert matches("[^a]", "b")?
+    assert matches("[a-z]", "m")?
+    assert !matches("[a-z]", "M")?
+    assert matches("[!a-z]", "M")?
+    assert matches("a[0-9]b", "a0b")?
+    assert matches("a[0-9]b", "a9b")?
+    assert !matches("a[0-9]b", "a_b")?
+    assert matches("a[!0-9]b", "a_b")?
+    assert !matches("a[!0-9]b", "a0b")?
+    assert matches("[a-z123]", "1")?
+    assert matches("[123a-z]", "1")?
+    assert matches("[-]", "-")?
+    assert matches("[]]", "]")?
+    assert matches("[[]", "[")?
+    assert matches("[*]", "*")?
+    assert matches("[?]", "?")?
+    assert matches("[!!]", "a")?
+    assert !matches("[!!]", "!")?
+    assert matches("[abc-]", "-")?
+    assert matches("[-abc]", "-")?
+    assert matches("[-a-c]", "b")?
+    assert matches("[a-c-]", "b")?
+    assert !matches("[!-]", "-")?
+    assert matches("[]-z]", "^")?
+    assert matches("[--z]", "a")?
+    assert matches("[ --]", "-")?
+    assert matches("_[[]_[]]_[?]_[*]_!_", "_[_]_?_*_!_")?
+}
+
+test "class and separator" {
+    assert matches("abc[/]def", "abc/def")?
+    assert !matches_litsep("abc[/]def", "abc/def")?
+    assert matches_litsep("abc/def", "abc/def")?
+    assert !matches_litsep("abc*def", "abc/def")?
+    assert !matches_litsep("*.c", "mozilla-sha1/sha1.c")?
+    assert matches("**/[!a]", "/")?
+    assert matches("**/[.-0]", "/")?
+    assert !matches_litsep("**/[!a]", "/")?
+    assert !matches_litsep("**/[.-0]", "/")?
+    assert matches_litsep("**/*.py[cod]", "src/module.pyc")?
+    assert !matches_litsep("**/*.py[cod]", "src/module.pyi")?
+    assert matches_litsep("**/[!/]", "foo/a")?
+    let slash_class = globset.GlobBuilder.new("*[/]*").literal_separator(true).build()?.compile_matcher()
+    assert !slash_class.is_match("a/b")
+    let neg_class = globset.GlobBuilder.new("[^a]*").literal_separator(true).build()?.compile_matcher()
+    assert !neg_class.is_match("/b")
+    let range_class = globset.GlobBuilder.new("[ -~]").literal_separator(true).build()?.compile_matcher()
+    assert !range_class.is_match("/")
+    assert range_class.is_match("a")
+}
+
+test "posix classes" {
+    assert matches("[[:space:]]", " ")?
+    assert matches("[[:space:]]", "\t")?
+    assert !matches("[[:space:]]", "a")?
+    assert matches("[[:digit:]]", "5")?
+    assert !matches("[[:digit:]]", "x")?
+    assert matches("[[:alpha:]]", "a")?
+    assert matches("[[:alpha:]]", "Z")?
+    assert matches("[[:lower:]]", "a")?
+    assert !matches("[[:lower:]]", "Z")?
+    assert matches("[[:upper:]]", "Z")?
+    assert matches("[[:alnum:]]", "3")?
+    assert matches("[[:xdigit:]]", "f")?
+    assert matches("[[:xdigit:]]", "A")?
+    assert matches("[^[:digit:]]", "a")?
+    assert !matches("[^[:digit:]]", "5")?
+    assert matches("[![:space:]]", "x")?
+    assert matches("[[:digit:]a-f]", "c")?
+    assert matches("[[:digit:]a-f]", "7")?
+    assert !matches("[[:digit:]a-f]", "g")?
+    assert matches("[a[:space:]]", " ")?
+    assert matches("foo[[:space:]]bar.txt", "foo bar.txt")?
+    assert matches("test[[:digit:]].txt", "test9.txt")?
+    assert !matches("test[[:digit:]].txt", "testa.txt")?
+    assert matches("[-[:digit:]]", "-")?
+    assert matches("[[:digit:]-]", "-")?
+    assert matches("[[:digit:][:alpha:]]", "a")?
+    assert matches("[[:digit:][:alpha:]]", "5")?
+}
+
+test "alternates" {
+    assert matches("a,b", "a,b")?
+    assert matches(",", ",")?
+    assert matches("{a,b}", "a")?
+    assert matches("{a,b}", "b")?
+    assert !matches("{a,b}", "c")?
+    assert matches("{foo}", "foo")?
+    assert matches("{*.foo,*.bar,*.wat}", "test.foo")?
+    assert matches("{*.foo,*.bar,*.wat}", "test.bar")?
+    assert matches("{*.foo,*.bar,*.wat}", "test.wat")?
+    assert matches("{**/src/**,foo}", "abc/src/bar")?
+    assert matches("{**/src/**,foo}", "foo")?
+    assert matches("{[}],foo}", "}")?
+    assert matches("{a,{b,c}}", "c")?
+    assert matches("{{a,b},{c,d}}", "d")?
+    assert matches("{a,b{c,d}}", "bc")?
+    assert matches("{a,b{c,d}}", "bd")?
+    assert matches("{a,b{c,d}}", "a")?
+    assert matches("src/{main,lib}.rs", "src/lib.rs")?
+    assert !matches("src/{main,lib}.rs", "src/other.rs")?
+}
+
+test "empty alternates option" {
+    assert matches("foo{,.txt}", "foo.txt")?
+    assert !matches("foo{,.txt}", "foo")?
+    assert matches_ealt("foo{,.txt}", "foo")?
+    assert matches_ealt("foo{,.txt}", "foo.txt")?
+}
+
+test "backslash escapes" {
+    assert matches("\\[", "[")?
+    assert matches("\\?", "?")?
+    assert matches("\\*", "*")?
+    assert matches("\\a", "a")?
+    assert matches("\\\\", "\\")?
+    assert matches("foo\\*bar", "foo*bar")?
+    assert !matches("foo\\*bar", "fooXbar")?
+    assert matches_nobslash("\\[a-z]", "\\a")?
+    assert matches_nobslash("\\?", "\\a")?
+    assert matches_nobslash("\\*", "\\\\")?
+    assert matches_nobslash("abc\\def", "abc\\def")?
+    assert !matches_nobslash("abc\\def", "abc/def")?
+}
+
+test "case insensitive" {
+    assert matches_casei("aBcDeFg", "aBcDeFg")?
+    assert matches_casei("aBcDeFg", "abcdefg")?
+    assert matches_casei("aBcDeFg", "ABCDEFG")?
+    assert matches_casei("*.RS", "foo.rs")?
+    assert matches_casei("[a-z]", "M")?
+    assert matches_casei("[A-Z]", "m")?
+    assert !matches_casei("[!a-z]", "M")?
+    assert matches_casei("CAFÉ", "café")?
+    assert matches_casei("Σ", "σ")?
+    assert matches_casei("Σ", "ς")?
+    assert matches_casei("k", "K")?
+    assert matches_casei("s", "ſ")?
+    assert !matches("aBc", "abc")?
+}
+
+test "invalid patterns" {
+    assert error_kind("[") == globset.ErrorKind.UnclosedClass
+    assert error_kind("[]") == globset.ErrorKind.UnclosedClass
+    assert error_kind("[!") == globset.ErrorKind.UnclosedClass
+    assert error_kind("[!]") == globset.ErrorKind.UnclosedClass
+    assert error_kind("[abc") == globset.ErrorKind.UnclosedClass
+    assert error_kind("[z-a]") == globset.ErrorKind.InvalidRange { start: 122, end: 97 }
+    assert error_kind("[z--]") == globset.ErrorKind.InvalidRange { start: 122, end: 45 }
+    assert error_kind("{a,b") == globset.ErrorKind.UnclosedAlternates
+    assert error_kind("{a,{b,c}") == globset.ErrorKind.UnclosedAlternates
+    assert error_kind("a,b}") == globset.ErrorKind.UnopenedAlternates
+    assert error_kind("{a,b}}") == globset.ErrorKind.UnopenedAlternates
+    assert error_kind("}") == globset.ErrorKind.UnopenedAlternates
+    assert error_kind("\\") == globset.ErrorKind.DanglingEscape
+    assert error_kind("foo\\") == globset.ErrorKind.DanglingEscape
+    let err_result = try globset.Glob.new("[z-a]")
+    match err_result {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.glob == "[z-a]",
+    }
+}
+
+test "nested alternates depth limit" {
+    let ok_pattern = ""
+    for i in 0..100 {
+        ok_pattern.push("{")
+    }
+    ok_pattern.push("a")
+    for i in 0..100 {
+        ok_pattern.push("}")
+    }
+    assert matches(ok_pattern, "a")?
+    assert !matches(ok_pattern, "b")?
+    let over_pattern = ""
+    for i in 0..101 {
+        over_pattern.push("{")
+    }
+    over_pattern.push("a")
+    for i in 0..101 {
+        over_pattern.push("}")
+    }
+    assert error_kind(over_pattern) == globset.ErrorKind.TooManyNestedAlternates
+}
+
+test "allow unclosed class option" {
+    assert matches_unclosed("[", "[")?
+    assert matches_unclosed("[abc", "[abc")?
+    assert matches_unclosed("[]", "[]")?
+    assert matches_unclosed("[][", "[][")?
+    assert matches_unclosed("[!", "[!")?
+    assert matches_unclosed("[!]", "[!]")?
+    assert matches_unclosed("{[abc,xyz}", "[abc")?
+    assert matches_unclosed("{[abc,xyz}", "xyz")?
+    assert matches_unclosed("{[abc,[xyz}", "[xyz")?
+    assert matches_unclosed("{[abc],[xyz}", "a")?
+    assert matches_unclosed("{[abc],[xyz}", "[xyz")?
+}
+
+test "dot components are literal" {
+    assert !matches("./foo", "foo")?
+    assert matches("./foo", "./foo")?
+    assert matches("foo/../bar", "foo/../bar")?
+    assert !matches("foo/../bar", "bar")?
+    assert matches("**/..", "foo/..")?
+    assert matches("..", "..")?
+}
+
+test "newline rules mirror rust regex" {
+    // Rust compiles `*`/`?` to regex `.*`/`.` which skip `\n`;
+    // literal_separator forms `[^/]*`/`[^/]` do match it.
+    assert !matches("*", "a\nb")?
+    assert !matches("?", "\n")?
+    assert !matches("**", "a\nb")?
+    assert matches_litsep("*", "a\nb")?
+    assert matches_litsep("?", "\n")?
+    assert matches("[!a]", "\n")?
+    assert matches("a\nb", "a\nb")?
+}
+
+test "bangla and emoji codepoints" {
+    // Deliberate divergence from Rust's byte regex: `?` and
+    // classes match one codepoint, not one byte.
+    assert matches("ঢাকা/*.blood", "ঢাকা/মূল.blood")?
+    assert matches("**/বাংলা.txt", "নথি/বাংলা.txt")?
+    assert matches("?", "ক")?
+    assert !matches("?", "কখ")?
+    assert matches("??", "কখ")?
+    assert matches("[কখগ]", "খ")?
+    assert !matches("[কখগ]", "ঘ")?
+    assert matches("*.blood", "মূল.blood")?
+    assert matches("☃", "☃")?
+    assert matches("?", "☃")?
+    assert matches("a🙂b", "a🙂b")?
+    assert matches("a?b", "a🙂b")?
+    assert matches("{ঢাকা,চট্টগ্রাম}/*.txt", "চট্টগ্রাম/নোট.txt")?
+}
+
+test "glob accessors and regex" {
+    let g = globset.Glob.new("*.rs")?
+    assert g.glob() == "*.rs"
+    assert g.regex() == "(?-u)^.*\\.rs$"
+    assert globset.Glob.new("**")?.regex() == "(?-u)^.*$"
+    assert globset.Glob.new("a/**/b")?.regex() == "(?-u)^a(?:/|/.*/)b$"
+    assert globset.Glob.new("{a,b}")?.regex() == "(?-u)^(?:a|b)$"
+    assert globset.Glob.new("☃")?.regex() == "(?-u)^\\xe2\\x98\\x83$"
+    let ci = globset.GlobBuilder.new("a").case_insensitive(true).build()?
+    assert ci.regex() == "(?-u)(?i)^a$"
+    assert ci.options().case_insensitive
+    let ls = globset.GlobBuilder.new("?").literal_separator(true).build()?
+    assert ls.regex() == "(?-u)^[^/]$"
+    assert ls.options().literal_separator
+    assert ls.is_match("x")
+    assert !ls.is_match("/")
+}
+
+test "escape function" {
+    assert globset.escape("foo*bar") == "foo[*]bar"
+    assert globset.escape("foo?bar") == "foo[?]bar"
+    assert globset.escape("foo[bar") == "foo[[]bar"
+    assert globset.escape("foo]bar") == "foo[]]bar"
+    assert globset.escape("foo{bar") == "foo[{]bar"
+    assert globset.escape("foo}bar") == "foo[}]bar"
+    assert globset.escape("plain.txt") == "plain.txt"
+    assert matches(globset.escape("a*b?c[d]"), "a*b?c[d]")?
+    assert !matches(globset.escape("a*b"), "axb")?
+}
+
+test "candidate basename and extension" {
+    let c = globset.Candidate.new("src/lib.rs")
+    assert c.path() == "src/lib.rs"
+    assert c.basename() == "lib.rs"
+    assert c.extension() == ".rs"
+    assert globset.Candidate.new("foo").basename() == "foo"
+    assert globset.Candidate.new("foo").extension() == ""
+    assert globset.Candidate.new(".rs").extension() == ".rs"
+    assert globset.Candidate.new("foo/..").basename() == ""
+    assert globset.Candidate.new("").basename() == ""
+    assert globset.Candidate.new("").extension() == ""
+    assert globset.Candidate.new("a/b/").basename() == ""
+    let m = globset.Glob.new("**/*.rs")?.compile_matcher()
+    assert m.is_match_candidate(globset.Candidate.new("src/lib.rs"))
+    assert !m.is_match_candidate(globset.Candidate.new("src/lib.txt"))
+}
+
+test "glob set matching" {
+    let set = globset.GlobSetBuilder.new()
+        .add(globset.Glob.new("src/**/*.rs")?)
+        .add(globset.Glob.new("*.c")?)
+        .add(globset.Glob.new("src/lib.rs")?)
+        .build()
+    assert set.len() == 3
+    assert !set.is_empty()
+    assert set.is_match("foo.c")
+    assert set.is_match("src/foo.c")
+    assert !set.is_match("foo.rs")
+    assert !set.is_match("tests/foo.rs")
+    assert set.is_match("src/foo.rs")
+    assert set.is_match("src/grep/src/main.rs")
+    assert !set.matches_all("src/lib.rs")
+    assert !set.matches_all("src/a/b.c")
+    let found = set.matches("src/lib.rs")
+    assert found.len() == 2
+    assert found[0] == 0
+    assert found[1] == 2
+    let doc = globset.GlobSetBuilder.new()
+        .add(globset.Glob.new("*.rs")?)
+        .add(globset.Glob.new("src/lib.rs")?)
+        .add(globset.Glob.new("src/**/foo.rs")?)
+        .build()
+    let doc_found = doc.matches("src/bar/baz/foo.rs")
+    assert doc_found.len() == 2
+    assert doc_found[0] == 0
+    assert doc_found[1] == 2
+    assert doc.is_match_candidate(globset.Candidate.new("src/lib.rs"))
+    assert doc.matches_candidate(globset.Candidate.new("src/lib.rs")).len() == 2
+}
+
+test "empty glob set" {
+    let set = globset.GlobSetBuilder.new().build()
+    assert set.is_empty()
+    assert set.len() == 0
+    assert !set.is_match("")
+    assert !set.is_match("a")
+    assert set.matches_all("a")
+    assert set.matches("a").len() == 0
+    assert globset.GlobSet.empty().is_empty()
+}
+
+test "glob set matches all" {
+    let literals = globset.GlobSet.new([globset.Glob.new("abc")?, globset.Glob.new("def")?])
+    assert !literals.matches_all("abc")
+    let one = globset.GlobSet.new([globset.Glob.new("abc")?])
+    assert one.matches_all("abc")
+    let exts = globset.GlobSet.new([globset.Glob.new("**/*.rs")?, globset.Glob.new("*.rs")?])
+    assert exts.matches_all("foo/a.rs")
+    let prefixes = globset.GlobSet.new([
+        globset.Glob.new("a*")?,
+        globset.Glob.new("ab*")?,
+        globset.Glob.new("ab/c*")?,
+    ])
+    assert prefixes.matches_all("ab/c/def")
+    assert !prefixes.matches_all("abc")
+}
+
+test "builder options combine" {
+    let m = globset.GlobBuilder.new("SRC/*.RS")
+        .case_insensitive(true)
+        .literal_separator(true)
+        .build()?
+        .compile_matcher()
+    assert m.is_match("src/main.rs")
+    assert !m.is_match("src/deep/main.rs")
+    let opts = globset.Options {
+        case_insensitive: true,
+        literal_separator: true,
+        backslash_escape: true,
+        empty_alternates: false,
+        allow_unclosed_class: false,
+    }
+    assert globset.Glob.with_options("*.TXT", opts)?.is_match("notes.txt")
+    assert !globset.Glob.with_options("*.TXT", opts)?.is_match("a/notes.txt")
+}

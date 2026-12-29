@@ -1,0 +1,1270 @@
+namespace globset
+
+// Single glob and glob set matching, ported from the Rust `globset`
+// crate 0.4.22 (BurntSushi, MIT OR Unlicense). Behaviour, options,
+// error kinds and test vectors mirror the Rust crate; the
+// implementation is independent.
+//
+// Design choice: a direct NFA matcher over Unicode codepoints, not
+// Blood's first-party `regex` package. Rust globset compiles globs
+// to byte-mode regexes, where `?` matches one byte; here `?` and
+// character classes match one codepoint, so Bangla filenames behave
+// the way a reader expects. A direct matcher also keeps this
+// package at `caps: []` with no dependency, and lets `*` keep
+// Rust's exact newline rule (see `Glob`). `Glob.regex` still
+// renders the Rust-style regex string for debugging and parity.
+//
+// Syntax, as in Rust:
+//   `?`        any single character (never `/` with literal_separator)
+//   `*`        zero or more characters (never `/` with literal_separator)
+//   `**/`      prefix: all directories, including none (`**/foo`)
+//   `/**`      suffix: all sub-entries (`foo/**` needs `foo/` first)
+//   `/**/`     zero or more directories (`a/**/b` matches `a/b`)
+//   `**`       alone: matches everything, including the empty path
+//   `{a,b}`    alternates; nesting is allowed, up to 100 deep
+//   `[ab]`     character class; `[!ab]` and `[^ab]` negate it
+//   `[[:alpha:]]` POSIX classes, ASCII definitions, combinable
+// A `**` anywhere else is two consecutive `*` patterns, exactly as
+// in Rust globset 0.4.22 (the old InvalidRecursive error is gone).
+// Metacharacters can be escaped with class notation (`[*]`) or,
+// when backslash_escape is on, with a backslash (`\*`).
+
+/// Match semantics for one glob, mirroring Rust's `GlobBuilder`
+/// toggles. Defaults match Rust on Unix: backslash escapes on,
+/// everything else off.
+@derive(Copy, std.Eq, std.Show)
+pub struct Options {
+    /// Match case insensitively, using Unicode simple case folding
+    /// for the common scripts (see README for the exact coverage).
+    pub case_insensitive: bool = false,
+    /// A literal `/` is required to match a path separator: `*`,
+    /// `?` and character classes can then never match `/`.
+    pub literal_separator: bool = false,
+    /// `\` escapes the next character (and is never a separator).
+    /// When off, `\` is an ordinary literal character in Blood —
+    /// there is no Windows separator normalisation here.
+    pub backslash_escape: bool = true,
+    /// Accept an empty alternate: `foo{,.txt}` also matches `foo`.
+    /// When off (default), empty alternates are silently dropped,
+    /// so `foo{,.txt}` matches only `foo.txt`, as in Rust.
+    pub empty_alternates: bool = false,
+    /// Treat an unclosed `[` as a literal instead of an error,
+    /// for POSIX glob compatibility.
+    pub allow_unclosed_class: bool = false,
+}
+
+/// Why a glob pattern failed to parse. These are exactly the
+/// reachable `ErrorKind` variants of Rust globset 0.4.22; its
+/// deprecated InvalidRecursive and NestedAlternates and its
+/// regex-compilation error cannot occur in this implementation.
+@derive(Copy, std.Eq, std.Show)
+pub enum ErrorKind {
+    /// `[abc` — a character class with no closing `]`.
+    UnclosedClass,
+    /// `[z-a]` — a class range whose start is after its end.
+    /// Codepoints, so `[z-a]` is start 122, end 97.
+    InvalidRange { start: u64, end: u64 },
+    /// `a,b}` — a `}` with no matching `{`.
+    UnopenedAlternates,
+    /// `{a,b` — a `{` with no matching `}`.
+    UnclosedAlternates,
+    /// Alternates nested more than 100 deep.
+    TooManyNestedAlternates,
+    /// A trailing `\` with backslash_escape on.
+    DanglingEscape,
+}
+
+/// A glob pattern that failed to parse, mirroring Rust's `Error`:
+/// the offending pattern plus the kind of failure.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub glob: str,
+    pub kind: ErrorKind,
+}
+
+// One parsed glob token. Alternates hold one token list per branch.
+@derive(std.Eq, std.Show)
+priv enum Token {
+    Literal(u64),
+    Any,
+    ZeroOrMore,
+    RecursivePrefix,
+    RecursiveSuffix,
+    RecursiveZeroOrMore,
+    Class { negated: bool, ranges: Vec<(u64, u64)> },
+    Alternates(Vec<Vec<Token>>),
+}
+
+/// A successfully parsed glob pattern. Build one with `Glob.new`,
+/// `Glob.with_options` or `GlobBuilder`, then `compile_matcher`.
+@derive(std.Eq, std.Show)
+pub struct Glob {
+    pattern: str,
+    options: Options,
+    tokens: Vec<Token>,
+}
+
+/// A builder for one pattern, mirroring Rust's `GlobBuilder`.
+/// Option methods consume and return the builder, so they chain:
+/// `GlobBuilder.new("*.rs").literal_separator(true).build()?`
+@derive(std.Eq, std.Show)
+pub struct GlobBuilder {
+    pattern: str,
+    options: Options,
+}
+
+/// A matcher for a single glob, mirroring Rust's `GlobMatcher`.
+@derive(std.Eq, std.Show)
+pub struct GlobMatcher {
+    glob: Glob,
+    states: Vec<State>,
+    start: u64,
+}
+
+/// A candidate path for matching, mirroring Rust's `Candidate`.
+/// The path is used exactly as given: `.` and `..` components are
+/// literal text, nothing is normalised, and `\` is never treated
+/// as a separator. `basename` is the final component (empty when
+/// the path is empty or ends in `..`), `extension` is the part of
+/// the basename from its final `.` (so `.rs` has extension `.rs`),
+/// matching Rust's definitions.
+@derive(std.Eq, std.Show)
+pub struct Candidate {
+    path: str,
+    basename: str,
+    extension: str,
+}
+
+/// A group of globs matched together, mirroring Rust's `GlobSet`.
+/// `matches` reports the 0-based indices of every glob that
+/// matched, in order.
+@derive(std.Eq, std.Show)
+pub struct GlobSet {
+    matchers: Vec<GlobMatcher>,
+}
+
+/// Builds a `GlobSet`, mirroring Rust's `GlobSetBuilder`.
+/// `add` consumes and returns the builder, so calls chain.
+@derive(std.Eq, std.Show)
+pub struct GlobSetBuilder {
+    globs: Vec<Glob>,
+}
+
+// NFA states for the direct matcher. `Star`, `RecursivePrefix`
+// and `SuffixBody` can be left without consuming a character;
+// `PrefixBody`, `SuffixBody` and `ZeroBody` are the "inside a
+// recursive match" states. Any-character transitions never match
+// `\n`, mirroring Rust's regex `.`/`.*` — except `Any` and `Star`
+// under literal_separator, whose Rust forms `[^/]`/`[^/]*` do
+// match a newline.
+@derive(std.Eq, std.Show)
+priv enum State {
+    Epsilon(Vec<u64>),
+    Literal { cp: u64, next: u64 },
+    Any { literal_separator: bool, next: u64 },
+    Star { literal_separator: bool, next: u64 },
+    Class { negated: bool, ranges: Vec<(u64, u64)>, literal_separator: bool, next: u64 },
+    RecursivePrefix { next: u64, body: u64 },
+    PrefixBody { next: u64 },
+    RecursiveSuffix { next: u64, body: u64 },
+    SuffixBody { next: u64 },
+    RecursiveZeroOrMore { next: u64, body: u64 },
+    ZeroBody { next: u64 },
+    Match,
+}
+
+priv fn codepoints(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for c in s.chars() {
+        out.push(c.to_u64())
+    }
+    out
+}
+
+priv fn substr(s: str, start: u64, end: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in start..end {
+        bytes.push_byte(s.byte(i))
+    }
+    bytes.to_str() ?? ""
+}
+
+/// Escape glob metacharacters in `s` by bracketing them, exactly
+/// like Rust's `globset::escape`: `escape("foo*bar")` is
+/// `"foo[*]bar"`, and the result as a glob matches `s` literally.
+pub fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let cp = c.to_u64()
+        if cp == 63 || cp == 42 || cp == 91 || cp == 93 || cp == 123 || cp == 125 {
+            out.push_byte(91)
+            push_codepoint(mut out, cp)
+            out.push_byte(93)
+        } else {
+            push_codepoint(mut out, cp)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    // UTF-8 encode one codepoint by hand; Bytes has no char push.
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 + cp / 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + cp / 4096).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else {
+        out.push_byte((240 + cp / 262144).to_u8())
+        out.push_byte((128 + (cp / 4096) % 64).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+// Unicode simple case folding for the scripts people actually put
+// in filenames: ASCII, Latin-1 and Latin Extended, Greek, Cyrillic,
+// Armenian, Georgian, fullwidth, plus the famous specials (Kelvin
+// sign folds to k, long s to s, micro sign to mu). Rust's regex
+// (?i) folds every Unicode scalar; codepoints outside this table
+// fold to themselves here. See README "Honest limits".
+priv fn fold(cp: u64) -> u64 {
+    if cp >= 65 && cp <= 90 { return cp + 32 }
+    if cp == 181 { return 956 }
+    if cp >= 192 && cp <= 214 { return cp + 32 }
+    if cp >= 216 && cp <= 222 { return cp + 32 }
+    if cp == 376 { return 255 }
+    if cp == 383 { return 115 }
+    if cp >= 256 && cp <= 310 && cp % 2 == 0 { return cp + 1 }
+    if cp >= 313 && cp <= 327 && cp % 2 == 1 { return cp + 1 }
+    if cp >= 330 && cp <= 374 && cp % 2 == 0 { return cp + 1 }
+    if cp >= 377 && cp <= 381 && cp % 2 == 1 { return cp + 1 }
+    if cp >= 913 && cp <= 929 { return cp + 32 }
+    if cp >= 931 && cp <= 937 { return cp + 32 }
+    if cp == 962 { return 963 }
+    if cp >= 1024 && cp <= 1039 { return cp + 80 }
+    if cp >= 1040 && cp <= 1071 { return cp + 32 }
+    if cp >= 1120 && cp <= 1152 && cp % 2 == 0 { return cp + 1 }
+    if cp >= 1162 && cp <= 1214 && cp % 2 == 0 { return cp + 1 }
+    if cp >= 1329 && cp <= 1366 { return cp + 48 }
+    if cp >= 4256 && cp <= 4293 { return cp + 7264 }
+    if cp == 8490 { return 107 }
+    if cp == 8491 { return 229 }
+    if cp >= 65313 && cp <= 65338 { return cp + 32 }
+    cp
+}
+
+priv fn fold_eq(a: u64, b: u64, case_insensitive: bool) -> bool {
+    if a == b { return true }
+    if !case_insensitive { return false }
+    fold(a) == fold(b)
+}
+
+// ---------------------------------------------------------------------
+// Parser. This mirrors the structure of Rust globset's parser,
+// including its prev/cur tracking, so `**` placement inside
+// alternates and other edge cases land the same way.
+// ---------------------------------------------------------------------
+
+priv struct Parser {
+    pattern: str,
+    chars: Vec<u64>,
+    pos: u64,
+    prev: Option<u64>,
+    cur: Option<u64>,
+    branches: Vec<Vec<Token>>,
+    alternates_stack: Vec<u64>,
+    found_unclosed_class: bool,
+    options: Options,
+}
+
+priv fn Parser.error(p: Parser, kind: ErrorKind) -> Error {
+    Error { glob: p.pattern.clone(), kind: kind }
+}
+
+priv fn Parser.bump(mut p: Parser) -> Option<u64> {
+    p.prev = p.cur
+    if p.pos < p.chars.len() {
+        p.cur = .Some(p.chars[p.pos])
+        p.pos = p.pos + 1
+    } else {
+        p.cur = .None
+    }
+    p.cur
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u64> {
+    if p.pos < p.chars.len() { .Some(p.chars[p.pos]) } else { .None }
+}
+
+priv fn Parser.push_token(mut p: Parser, tok: Token) {
+    let last = p.branches.len() - 1
+    p.branches[last].push(tok.clone())
+}
+
+priv fn Parser.pop_token(mut p: Parser) -> Token {
+    let last = p.branches.len() - 1
+    p.branches[last].pop() ?? Token.Any
+}
+
+priv fn Parser.have_tokens(p: Parser) -> bool {
+    p.branches[p.branches.len() - 1].len() > 0
+}
+
+priv fn is_separator(cp: u64) -> bool {
+    cp == 47
+}
+
+priv fn Parser.parse(mut p: Parser) fails { Error } {
+    let done = false
+    while !done {
+        let next = p.bump()
+        match next {
+            .None => done = true,
+            .Some(c) => {
+                if c == 63 {
+                    p.push_token(Token.Any)
+                } else if c == 42 {
+                    p.parse_star()
+                } else if c == 91 && !p.found_unclosed_class {
+                    p.parse_class()?
+                } else if c == 123 {
+                    p.push_alternate()?
+                } else if c == 125 {
+                    p.pop_alternate()?
+                } else if c == 44 {
+                    p.parse_comma()
+                } else if c == 92 {
+                    p.parse_backslash()?
+                } else {
+                    p.push_token(Token.Literal(c))
+                }
+            }
+        }
+    }
+}
+
+priv fn Parser.push_alternate(mut p: Parser) fails { Error } {
+    // Same bound as Rust: 100 levels of nesting.
+    if p.alternates_stack.len() >= 100 {
+        fail p.error(ErrorKind.TooManyNestedAlternates)
+    }
+    p.alternates_stack.push(p.branches.len())
+    p.branches.push(Vec.new<Token>())
+}
+
+priv fn Parser.pop_alternate(mut p: Parser) fails { Error } {
+    if p.alternates_stack.len() == 0 {
+        fail p.error(ErrorKind.UnopenedAlternates)
+    }
+    let start = p.alternates_stack.pop() ?? 0
+    let alts = Vec.new<Vec<Token>>()
+    while p.branches.len() > start {
+        alts.push(p.branches[start].clone())
+        // Remove branches[start] by shifting the rest down.
+        for i in start..p.branches.len() - 1 {
+            p.branches[i] = p.branches[i + 1].clone()
+        }
+        let _ = p.branches.pop() ?? Vec.new<Token>()
+    }
+    p.push_token(Token.Alternates(alts))
+}
+
+priv fn Parser.parse_comma(mut p: Parser) {
+    if p.alternates_stack.len() == 0 {
+        p.push_token(Token.Literal(44))
+    } else {
+        p.branches.push(Vec.new<Token>())
+    }
+}
+
+priv fn Parser.parse_backslash(mut p: Parser) fails { Error } {
+    if p.options.backslash_escape {
+        match p.bump() {
+            .None => fail p.error(ErrorKind.DanglingEscape),
+            .Some(c) => p.push_token(Token.Literal(c)),
+        }
+    } else {
+        // No Windows separator normalisation in Blood: a backslash
+        // that does not escape is an ordinary literal character.
+        p.push_token(Token.Literal(92))
+    }
+}
+
+priv fn Parser.parse_star(mut p: Parser) {
+    let prev = p.prev
+    if p.peek() != .Some(42) {
+        p.push_token(Token.ZeroOrMore)
+        return
+    }
+    let _ = p.bump()
+    if !p.have_tokens() {
+        let next_is_sep = match p.peek() {
+            .None => true,
+            .Some(c) => is_separator(c),
+        }
+        if !next_is_sep {
+            p.push_token(Token.ZeroOrMore)
+            p.push_token(Token.ZeroOrMore)
+        } else {
+            p.push_token(Token.RecursivePrefix)
+            let _ = p.bump()
+        }
+        return
+    }
+    let prev_is_sep = match prev {
+        .None => false,
+        .Some(c) => is_separator(c),
+    }
+    if !prev_is_sep {
+        if p.branches.len() <= 1 || (prev != .Some(44) && prev != .Some(123)) {
+            p.push_token(Token.ZeroOrMore)
+            p.push_token(Token.ZeroOrMore)
+            return
+        }
+    }
+    let is_suffix = match p.peek() {
+        .None => true,
+        .Some(44) => p.branches.len() >= 2,
+        .Some(125) => p.branches.len() >= 2,
+        .Some(c) => {
+            if is_separator(c) {
+                let _ = p.bump()
+                false
+            } else {
+                p.push_token(Token.ZeroOrMore)
+                p.push_token(Token.ZeroOrMore)
+                return
+            }
+        }
+    }
+    // A `,` or `}` only ends a recursive suffix inside alternates;
+    // at top level `a/**,b` is `a/` + `**` as two stars + `,b`.
+    if (p.peek() == .Some(44) || p.peek() == .Some(125)) && p.branches.len() < 2 {
+        p.push_token(Token.ZeroOrMore)
+        p.push_token(Token.ZeroOrMore)
+        return
+    }
+    let popped = p.pop_token()
+    match popped {
+        .RecursivePrefix => p.push_token(Token.RecursivePrefix),
+        .RecursiveSuffix => p.push_token(Token.RecursiveSuffix),
+        _ => {
+            if is_suffix {
+                p.push_token(Token.RecursiveSuffix)
+            } else {
+                p.push_token(Token.RecursiveZeroOrMore)
+            }
+        }
+    }
+}
+
+priv fn posix_class_ranges(name: str) -> Option<Vec<(u64, u64)>> {
+    if name == "alnum" { return .Some([(48, 57), (65, 90), (97, 122)]) }
+    if name == "alpha" { return .Some([(65, 90), (97, 122)]) }
+    if name == "blank" { return .Some([(9, 9), (32, 32)]) }
+    if name == "cntrl" { return .Some([(0, 31), (127, 127)]) }
+    if name == "digit" { return .Some([(48, 57)]) }
+    if name == "graph" { return .Some([(33, 126)]) }
+    if name == "lower" { return .Some([(97, 122)]) }
+    if name == "print" { return .Some([(32, 126)]) }
+    if name == "punct" { return .Some([(33, 47), (58, 64), (91, 96), (123, 126)]) }
+    if name == "space" { return .Some([(9, 13), (32, 32)]) }
+    if name == "upper" { return .Some([(65, 90)]) }
+    if name == "xdigit" { return .Some([(48, 57), (65, 70), (97, 102)]) }
+    .None
+}
+
+// Try to read a POSIX class body after a `[` inside a class whose
+// next character is `:`. On a well-formed `[:name:]` the ranges are
+// returned (an unknown name yields .None but still consumes the
+// body, mirroring Rust). Anything else restores the parser state.
+priv fn Parser.try_parse_posix_class(mut p: Parser) -> Option<Vec<(u64, u64)>> {
+    let saved_pos = p.pos
+    let saved_prev = p.prev
+    let saved_cur = p.cur
+    if p.bump() != .Some(58) {
+        p.pos = saved_pos
+        p.prev = saved_prev
+        p.cur = saved_cur
+        return .None
+    }
+    let name = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        match p.bump() {
+            .Some(58) => {
+                if p.peek() == .Some(93) {
+                    let _ = p.bump()
+                    return posix_class_ranges(name.to_str() ?? "")
+                }
+                p.pos = saved_pos
+                p.prev = saved_prev
+                p.cur = saved_cur
+                return .None
+            }
+            .Some(c) => {
+                if c >= 97 && c <= 122 && name.len() < 8 {
+                    name.push_byte(c.to_u8())
+                } else {
+                    p.pos = saved_pos
+                    p.prev = saved_prev
+                    p.cur = saved_cur
+                    return .None
+                }
+            }
+            .None => {
+                p.pos = saved_pos
+                p.prev = saved_prev
+                p.cur = saved_cur
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn Parser.parse_class(mut p: Parser) fails { Error } {
+    let saved_pos = p.pos
+    let saved_prev = p.prev
+    let saved_cur = p.cur
+    let ranges = Vec.new<(u64, u64)>()
+    let negated = match p.peek() {
+        .Some(33) => {
+            let _ = p.bump()
+            true
+        }
+        .Some(94) => {
+            let _ = p.bump()
+            true
+        }
+        _ => false,
+    }
+    let first = true
+    let in_range = false
+    let closed = false
+    while !closed {
+        match p.bump() {
+            .None => {
+                if p.options.allow_unclosed_class {
+                    p.pos = saved_pos
+                    p.prev = saved_prev
+                    p.cur = saved_cur
+                    p.found_unclosed_class = true
+                    p.push_token(Token.Literal(91))
+                    return
+                }
+                fail p.error(ErrorKind.UnclosedClass)
+            }
+            .Some(c) => {
+                if c == 93 {
+                    if first {
+                        ranges.push((93, 93))
+                    } else {
+                        closed = true
+                    }
+                } else if c == 45 {
+                    if first {
+                        ranges.push((45, 45))
+                    } else if in_range {
+                        let last = ranges.len() - 1
+                        let start = ranges[last].0
+                        if 45 < start {
+                            fail p.error(ErrorKind.InvalidRange { start: start, end: 45 })
+                        }
+                        ranges[last] = (start, 45)
+                        in_range = false
+                    } else {
+                        in_range = true
+                    }
+                } else if c == 91 && !in_range && p.peek() == .Some(58) {
+                    match p.try_parse_posix_class() {
+                        .Some(class_ranges) => {
+                            for i in 0..class_ranges.len() {
+                                ranges.push(class_ranges[i])
+                            }
+                        }
+                        .None => ranges.push((91, 91)),
+                    }
+                    in_range = false
+                } else {
+                    if in_range {
+                        let last = ranges.len() - 1
+                        let start = ranges[last].0
+                        if c < start {
+                            fail p.error(ErrorKind.InvalidRange { start: start, end: c })
+                        }
+                        ranges[last] = (start, c)
+                    } else {
+                        ranges.push((c, c))
+                    }
+                    in_range = false
+                }
+                first = false
+            }
+        }
+    }
+    if in_range {
+        ranges.push((45, 45))
+    }
+    p.push_token(Token.Class { negated: negated, ranges: ranges })
+}
+
+// ---------------------------------------------------------------------
+// NFA compilation and matching.
+// ---------------------------------------------------------------------
+
+priv fn tokens_regex_empty(tokens: Vec<Token>, options: Options) -> bool {
+    for i in 0..tokens.len() {
+        match tokens[i].clone() {
+            .Alternates(branches) => {
+                let any_part = false
+                for j in 0..branches.len() {
+                    if !tokens_regex_empty(branches[j].clone(), options) {
+                        any_part = true
+                    } else if options.empty_alternates {
+                        any_part = true
+                    }
+                }
+                if any_part { return false }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv struct Compiler {
+    states: Vec<State>,
+    options: Options,
+}
+
+priv fn Compiler.add(mut c: Compiler, state: State) -> u64 {
+    c.states.push(state.clone())
+    c.states.len() - 1
+}
+
+priv fn Compiler.compile_seq(mut c: Compiler, tokens: Vec<Token>, next: u64) -> u64 {
+    let start = next
+    let i = tokens.len()
+    while i > 0 {
+        i = i - 1
+        start = c.compile_token(tokens[i].clone(), start)
+    }
+    start
+}
+
+priv fn Compiler.compile_token(mut c: Compiler, tok: Token, next: u64) -> u64 {
+    match tok {
+        .Literal(cp) => c.add(State.Literal { cp: cp, next: next }),
+        .Any => c.add(State.Any { literal_separator: c.options.literal_separator, next: next }),
+        .ZeroOrMore => c.add(State.Star { literal_separator: c.options.literal_separator, next: next }),
+        .RecursivePrefix => {
+            let body = c.add(State.PrefixBody { next: next })
+            c.add(State.RecursivePrefix { next: next, body: body })
+        }
+        .RecursiveSuffix => {
+            let body = c.add(State.SuffixBody { next: next })
+            c.add(State.RecursiveSuffix { next: next, body: body })
+        }
+        .RecursiveZeroOrMore => {
+            let body = c.add(State.ZeroBody { next: next })
+            c.add(State.RecursiveZeroOrMore { next: next, body: body })
+        }
+        .Class { negated, ranges } => {
+            let expanded = ranges.clone()
+            if c.options.case_insensitive {
+                for i in 0..ranges.len() {
+                    let lo = fold(ranges[i].0)
+                    let hi = fold(ranges[i].1)
+                    if lo <= hi && (lo != ranges[i].0 || hi != ranges[i].1) {
+                        expanded.push((lo, hi))
+                    }
+                }
+            }
+            c.add(State.Class {
+                negated: negated,
+                ranges: expanded,
+                literal_separator: c.options.literal_separator,
+                next: next,
+            })
+        }
+        .Alternates(branches) => {
+            let starts = Vec.new<u64>()
+            for i in 0..branches.len() {
+                let branch = branches[i].clone()
+                if tokens_regex_empty(branch, c.options) && !c.options.empty_alternates {
+                    // Empty alternates are dropped, as in Rust.
+                } else {
+                    starts.push(c.compile_seq(branch, next))
+                }
+            }
+            if starts.len() == 0 {
+                c.add(State.Epsilon([next]))
+            } else if starts.len() == 1 {
+                starts[0]
+            } else {
+                c.add(State.Epsilon(starts))
+            }
+        }
+    }
+}
+
+priv fn class_matches(
+    negated: bool,
+    ranges: Vec<(u64, u64)>,
+    literal_separator: bool,
+    case_insensitive: bool,
+    cp: u64,
+) -> bool {
+    if literal_separator && cp == 47 {
+        return false
+    }
+    let inside = false
+    for i in 0..ranges.len() {
+        if cp >= ranges[i].0 && cp <= ranges[i].1 {
+            inside = true
+        }
+        if case_insensitive {
+            let folded = fold(cp)
+            if folded >= ranges[i].0 && folded <= ranges[i].1 {
+                inside = true
+            }
+        }
+    }
+    if negated { !inside } else { inside }
+}
+
+priv fn closure(states: Vec<State>, seeds: Vec<u64>) -> Vec<u64> {
+    let seen = Vec.filled<bool>(states.len(), false)
+    let stack = seeds.clone()
+    let out = Vec.new<u64>()
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        if !seen[id] {
+            seen[id] = true
+            out.push(id)
+            match states[id].clone() {
+                .Epsilon(targets) => {
+                    for i in 0..targets.len() {
+                        stack.push(targets[i])
+                    }
+                }
+                .Star { next, .. } => stack.push(next),
+                .RecursivePrefix { next, .. } => stack.push(next),
+                .SuffixBody { next } => stack.push(next),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn nfa_is_match(
+    states: Vec<State>,
+    start: u64,
+    case_insensitive: bool,
+    path: Vec<u64>,
+) -> bool {
+    let current = closure(states, [start])
+    for i in 0..path.len() {
+        let cp = path[i]
+        let seeds = Vec.new<u64>()
+        for j in 0..current.len() {
+            match states[current[j]].clone() {
+                .Literal { cp: want, next } => {
+                    if fold_eq(want, cp, case_insensitive) {
+                        seeds.push(next)
+                    }
+                }
+                .Any { literal_separator, next } => {
+                    if literal_separator {
+                        if cp != 47 { seeds.push(next) }
+                    } else if cp != 10 {
+                        seeds.push(next)
+                    }
+                }
+                .Star { literal_separator, .. } => {
+                    let ok = if literal_separator { cp != 47 } else { cp != 10 }
+                    if ok { seeds.push(current[j]) }
+                }
+                .Class { negated, ranges, literal_separator, next } => {
+                    if class_matches(negated, ranges, literal_separator, case_insensitive, cp) {
+                        seeds.push(next)
+                    }
+                }
+                .RecursivePrefix { next, body } => {
+                    if cp == 47 {
+                        seeds.push(next)
+                    }
+                    if cp != 10 {
+                        seeds.push(body)
+                    }
+                }
+                .PrefixBody { next } => {
+                    if cp == 47 {
+                        seeds.push(next)
+                    }
+                    if cp != 10 {
+                        seeds.push(current[j])
+                    }
+                }
+                .RecursiveSuffix { body, .. } => {
+                    if cp == 47 {
+                        seeds.push(body)
+                    }
+                }
+                .SuffixBody { .. } => {
+                    if cp != 10 {
+                        seeds.push(current[j])
+                    }
+                }
+                .RecursiveZeroOrMore { next, body } => {
+                    if cp == 47 {
+                        seeds.push(next)
+                        seeds.push(body)
+                    }
+                }
+                .ZeroBody { next } => {
+                    if cp == 47 {
+                        seeds.push(next)
+                    }
+                    if cp != 10 {
+                        seeds.push(current[j])
+                    }
+                }
+                _ => {}
+            }
+        }
+        if seeds.len() == 0 {
+            return false
+        }
+        current = closure(states, seeds)
+    }
+    for j in 0..current.len() {
+        match states[current[j]].clone() {
+            .Match => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------
+// Rust-style regex rendering, for `Glob.regex` parity/debugging.
+// The matcher itself never uses this string.
+// ---------------------------------------------------------------------
+
+priv fn push_escaped_literal(mut out: std.bytes.Bytes, cp: u64) {
+    if cp > 127 {
+        // Rust escapes each UTF-8 byte: snowman becomes \xe2\x98\x83.
+        let buf = std.bytes.Bytes.new()
+        push_codepoint(mut buf, cp)
+        let hex = "0123456789abcdef"
+        for i in 0..buf.len() {
+            let b = buf.view_of()[i].to_u64()
+            out.push_str("\\x")
+            out.push_byte(hex.byte(b / 16))
+            out.push_byte(hex.byte(b % 16))
+        }
+        return
+    }
+    // regex-syntax meta characters.
+    if cp == 92 || cp == 46 || cp == 43 || cp == 42 || cp == 63 || cp == 40
+        || cp == 41 || cp == 124 || cp == 91 || cp == 93 || cp == 123
+        || cp == 125 || cp == 94 || cp == 36 || cp == 35 || cp == 38
+        || cp == 45 || cp == 126
+    {
+        out.push_byte(92)
+    }
+    out.push_byte(cp.to_u8())
+}
+
+priv fn tokens_to_regex(mut out: std.bytes.Bytes, tokens: Vec<Token>, options: Options) {
+    for i in 0..tokens.len() {
+        match tokens[i].clone() {
+            .Literal(cp) => push_escaped_literal(mut out, cp),
+            .Any => {
+                if options.literal_separator {
+                    out.push_str("[^/]")
+                } else {
+                    out.push_str(".")
+                }
+            }
+            .ZeroOrMore => {
+                if options.literal_separator {
+                    out.push_str("[^/]*")
+                } else {
+                    out.push_str(".*")
+                }
+            }
+            .RecursivePrefix => out.push_str("(?:/?|.*/)"),
+            .RecursiveSuffix => out.push_str("/.*"),
+            .RecursiveZeroOrMore => out.push_str("(?:/|/.*/)"),
+            .Class { negated, ranges } => {
+                let use_ranges = Vec.new<(u64, u64)>()
+                if options.literal_separator && !negated {
+                    for j in 0..ranges.len() {
+                        let lo = ranges[j].0
+                        let hi = ranges[j].1
+                        if lo > 47 || hi < 47 {
+                            use_ranges.push((lo, hi))
+                        } else if lo == 47 && hi == 47 {
+                            // Slash alone is excluded entirely.
+                        } else if lo == 47 {
+                            use_ranges.push((48, hi))
+                        } else if hi == 47 {
+                            use_ranges.push((lo, 46))
+                        } else {
+                            use_ranges.push((lo, 46))
+                            use_ranges.push((48, hi))
+                        }
+                    }
+                } else {
+                    for j in 0..ranges.len() {
+                        use_ranges.push(ranges[j])
+                    }
+                }
+                if use_ranges.len() == 0 {
+                    out.push_str("[^\\s\\S]")
+                } else {
+                    out.push_byte(91)
+                    if negated {
+                        out.push_byte(94)
+                        if options.literal_separator {
+                            out.push_byte(47)
+                        }
+                    }
+                    for j in 0..use_ranges.len() {
+                        push_escaped_literal(mut out, use_ranges[j].0)
+                        if use_ranges[j].0 != use_ranges[j].1 {
+                            out.push_byte(45)
+                            push_escaped_literal(mut out, use_ranges[j].1)
+                        }
+                    }
+                    out.push_byte(93)
+                }
+            }
+            .Alternates(branches) => {
+                let parts = Vec.new<str>()
+                for j in 0..branches.len() {
+                    let part = std.bytes.Bytes.new()
+                    tokens_to_regex(mut part, branches[j].clone(), options)
+                    let text = part.to_str() ?? ""
+                    if text.len() > 0 || options.empty_alternates {
+                        parts.push(text)
+                    }
+                }
+                if parts.len() > 0 {
+                    out.push_str("(?:")
+                    for j in 0..parts.len() {
+                        if j > 0 { out.push_byte(124) }
+                        out.push_str(parts[j])
+                    }
+                    out.push_byte(41)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------
+
+/// Parse `pattern` with default options (Rust on Unix).
+pub fn Glob.new(pattern: str) -> Glob fails { Error } {
+    Glob.with_options(pattern, Options {
+        case_insensitive: false,
+        literal_separator: false,
+        backslash_escape: true,
+        empty_alternates: false,
+        allow_unclosed_class: false,
+    })?
+}
+
+/// Parse `pattern` with explicit `options`.
+pub fn Glob.with_options(pattern: str, options: Options) -> Glob fails { Error } {
+    let parser = Parser {
+        pattern: pattern.clone(),
+        chars: codepoints(pattern),
+        pos: 0,
+        prev: .None,
+        cur: .None,
+        branches: [Vec.new<Token>()],
+        alternates_stack: Vec.new<u64>(),
+        found_unclosed_class: false,
+        options: options,
+    }
+    parser.parse()?
+    if parser.branches.len() > 1 {
+        fail Error { glob: pattern.clone(), kind: ErrorKind.UnclosedAlternates }
+    }
+    Glob { pattern: pattern.clone(), options: options, tokens: parser.branches[0].clone() }
+}
+
+/// The pattern exactly as it was given.
+pub fn Glob.glob(g: Glob) -> str {
+    g.pattern.clone()
+}
+
+/// The options this glob was parsed with.
+pub fn Glob.options(g: Glob) -> Options {
+    g.options
+}
+
+/// The Rust-style regex this glob compiles to, e.g. `*.rs` becomes
+/// `(?-u)^.*\.rs$`. For debugging and parity only: matching uses
+/// the codepoint NFA, so `?` here is one codepoint, not one byte.
+pub fn Glob.regex(g: Glob) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("(?-u)")
+    if g.options.case_insensitive {
+        out.push_str("(?i)")
+    }
+    out.push_byte(94)
+    if g.tokens.len() == 1 {
+        match g.tokens[0].clone() {
+            .RecursivePrefix => {
+                out.push_str(".*$")
+                return out.to_str() ?? ""
+            }
+            _ => {}
+        }
+    }
+    tokens_to_regex(mut out, g.tokens, g.options)
+    out.push_byte(36)
+    out.to_str() ?? ""
+}
+
+/// Compile this glob into a matcher.
+pub fn Glob.compile_matcher(g: Glob) -> GlobMatcher {
+    let compiler = Compiler { states: Vec.new<State>(), options: g.options }
+    let match_state = compiler.add(State.Match)
+    // A lone `**` (also written `**/` or `**/**`) matches
+    // everything, like Rust's regex special case for it.
+    let lone_recursive = g.tokens.len() == 1 && match g.tokens[0].clone() {
+        .RecursivePrefix => true,
+        _ => false,
+    }
+    let start = if lone_recursive {
+        compiler.add(State.Star { literal_separator: false, next: match_state })
+    } else {
+        compiler.compile_seq(g.tokens, match_state)
+    }
+    GlobMatcher { glob: g.clone(), states: compiler.states.clone(), start: start }
+}
+
+/// Convenience: compile and match in one call. Prefer
+/// `compile_matcher` when matching many paths.
+pub fn Glob.is_match(g: Glob, path: str) -> bool {
+    g.compile_matcher().is_match(path)
+}
+
+/// Start building a glob with non-default options.
+pub fn GlobBuilder.new(pattern: str) -> GlobBuilder {
+    GlobBuilder {
+        pattern: pattern.clone(),
+        options: Options {
+            case_insensitive: false,
+            literal_separator: false,
+            backslash_escape: true,
+            empty_alternates: false,
+            allow_unclosed_class: false,
+        },
+    }
+}
+
+/// Toggle case-insensitive matching. Default off.
+pub fn GlobBuilder.case_insensitive(move b: GlobBuilder, yes: bool) -> GlobBuilder {
+    b.options.case_insensitive = yes
+    b
+}
+
+/// Toggle requiring a literal `/` to match a path separator.
+/// Default off: `*` and `?` match `/`.
+pub fn GlobBuilder.literal_separator(move b: GlobBuilder, yes: bool) -> GlobBuilder {
+    b.options.literal_separator = yes
+    b
+}
+
+/// Toggle backslash escaping. Default on (Rust on Unix).
+pub fn GlobBuilder.backslash_escape(move b: GlobBuilder, yes: bool) -> GlobBuilder {
+    b.options.backslash_escape = yes
+    b
+}
+
+/// Toggle accepting empty alternates. Default off.
+pub fn GlobBuilder.empty_alternates(move b: GlobBuilder, yes: bool) -> GlobBuilder {
+    b.options.empty_alternates = yes
+    b
+}
+
+/// Toggle treating an unclosed `[` as a literal. Default off.
+pub fn GlobBuilder.allow_unclosed_class(move b: GlobBuilder, yes: bool) -> GlobBuilder {
+    b.options.allow_unclosed_class = yes
+    b
+}
+
+/// Parse and build the glob.
+pub fn GlobBuilder.build(b: GlobBuilder) -> Glob fails { Error } {
+    Glob.with_options(b.pattern, b.options)?
+}
+
+/// The glob this matcher was compiled from.
+pub fn GlobMatcher.glob(m: GlobMatcher) -> Glob {
+    m.glob.clone()
+}
+
+/// Does `path` match? The path is matched exactly as given;
+/// `.` and `..` are literal text.
+pub fn GlobMatcher.is_match(m: GlobMatcher, path: str) -> bool {
+    nfa_is_match(
+        m.states,
+        m.start,
+        m.glob.options.case_insensitive,
+        codepoints(path),
+    )
+}
+
+/// Does this candidate match? Same result as `is_match` on its
+/// path; use a `Candidate` when matching one path against many
+/// globs so basename/extension are computed once.
+pub fn GlobMatcher.is_match_candidate(m: GlobMatcher, candidate: Candidate) -> bool {
+    m.is_match(candidate.path)
+}
+
+/// Create a candidate from a path string.
+pub fn Candidate.new(path: str) -> Candidate {
+    let last_slash: i64 = -1
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {
+            last_slash = i.to_i64()
+        }
+    }
+    let base_start = if last_slash < 0 { 0 } else { (last_slash + 1).to_u64() }
+    let basename = substr(path, base_start, path.len())
+    if basename == ".." || basename.len() == 0 {
+        basename = ""
+    }
+    let last_dot: i64 = -1
+    for i in 0..basename.len() {
+        if basename.byte(i) == 46 {
+            last_dot = i.to_i64()
+        }
+    }
+    let extension = if last_dot < 0 {
+        ""
+    } else {
+        substr(basename, last_dot.to_u64(), basename.len())
+    }
+    Candidate { path: path.clone(), basename: basename, extension: extension }
+}
+
+/// The path exactly as given.
+pub fn Candidate.path(c: Candidate) -> str {
+    c.path.clone()
+}
+
+/// The final component, or "" for an empty path or one ending
+/// in `..`.
+pub fn Candidate.basename(c: Candidate) -> str {
+    c.basename.clone()
+}
+
+/// The basename from its final `.`, or "" when there is no dot.
+pub fn Candidate.extension(c: Candidate) -> str {
+    c.extension.clone()
+}
+
+/// An empty set: matches nothing, `matches_all` is true.
+pub fn GlobSet.empty() -> GlobSet {
+    GlobSet { matchers: Vec.new<GlobMatcher>() }
+}
+
+/// Build a set from already-parsed globs. Unlike Rust this cannot
+/// fail: parsing already happened in `Glob.new`/`build`.
+pub fn GlobSet.new(globs: Vec<Glob>) -> GlobSet {
+    let matchers = Vec.new<GlobMatcher>()
+    for i in 0..globs.len() {
+        matchers.push(globs[i].clone().compile_matcher())
+    }
+    GlobSet { matchers: matchers }
+}
+
+/// Start building a set.
+pub fn GlobSetBuilder.new() -> GlobSetBuilder {
+    GlobSetBuilder { globs: Vec.new<Glob>() }
+}
+
+/// Add one glob. Consumes and returns the builder, so calls chain:
+/// `GlobSetBuilder.new().add(g1).add(g2).build()`
+pub fn GlobSetBuilder.add(move b: GlobSetBuilder, glob: Glob) -> GlobSetBuilder {
+    b.globs.push(glob.clone())
+    b
+}
+
+/// Build the set from every glob added so far.
+pub fn GlobSetBuilder.build(b: GlobSetBuilder) -> GlobSet {
+    GlobSet.new(b.globs)
+}
+
+/// Number of globs in the set.
+pub fn GlobSet.len(s: GlobSet) -> u64 {
+    s.matchers.len()
+}
+
+/// True when the set has no globs.
+pub fn GlobSet.is_empty(s: GlobSet) -> bool {
+    s.matchers.len() == 0
+}
+
+/// True when at least one glob matches `path`.
+pub fn GlobSet.is_match(s: GlobSet, path: str) -> bool {
+    for i in 0..s.matchers.len() {
+        if s.matchers[i].clone().is_match(path) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when at least one glob matches this candidate.
+pub fn GlobSet.is_match_candidate(s: GlobSet, candidate: Candidate) -> bool {
+    s.is_match(candidate.path)
+}
+
+/// True when every glob matches `path`. An empty set matches all.
+pub fn GlobSet.matches_all(s: GlobSet, path: str) -> bool {
+    for i in 0..s.matchers.len() {
+        if !s.matchers[i].clone().is_match(path) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when every glob matches this candidate.
+pub fn GlobSet.matches_all_candidate(s: GlobSet, candidate: Candidate) -> bool {
+    s.matches_all(candidate.path)
+}
+
+/// Indices of every glob that matches `path`, in order.
+pub fn GlobSet.matches(s: GlobSet, path: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..s.matchers.len() {
+        if s.matchers[i].clone().is_match(path) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Indices of every glob that matches this candidate, in order.
+pub fn GlobSet.matches_candidate(s: GlobSet, candidate: Candidate) -> Vec<u64> {
+    s.matches(candidate.path)
+}
