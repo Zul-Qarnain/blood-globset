@@ -23,14 +23,12 @@ as expected) instead of one byte.
 
 ## Install
 
-Once published:
-
 ```sh
 blood pkg add github:Zul-Qarnain/blood-globset@v0.1.0 --name globset
 blood pkg lock
 ```
 
-Or from the blood.supply registry, once listed there:
+Or from the [blood.supply registry](https://blood.supply/registry/#/zul-qarnain/globset):
 
 ```sh
 blood pkg add zul-qarnain/globset
